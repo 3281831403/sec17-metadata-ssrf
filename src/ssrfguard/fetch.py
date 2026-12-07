@@ -18,7 +18,15 @@ STAGES = ("url", "host", "address", "redirect", "path", "decision")
 MAX_ANSWERS = 3
 MAX_REDIRECTS = 3
 MAX_HOSTS = 4
-HOSTNAME = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$")
+MAX_HOST_LEN = 253
+# Lower-case dotted name: one or more labels, each starting and ending with an
+# alphanumeric character and containing only lower-case letters, digits and
+# inner hyphens.
+HOSTNAME = re.compile(r"^(?:[a-z0-9]+(?:-[a-z0-9]+)*\.)*[a-z0-9]+(?:-[a-z0-9]+)*$")
+_HEX = frozenset("0123456789abcdefABCDEF")
+_OCTAL = frozenset("01234567")
+_IPV4_MAX = 0xFFFFFFFF
+
 
 def _fail():
     raise ValueError(ERROR)
@@ -52,6 +60,17 @@ def _exact(value, keys):
     return value
 
 
+def _hostname(value):
+    if not isinstance(value, str) or not value.isascii():
+        return False
+    if not 1 <= len(value) <= MAX_HOST_LEN:
+        return False
+    # A host name is a dotted name: at least one label separator is required.
+    if "." not in value:
+        return False
+    return HOSTNAME.match(value) is not None
+
+
 def _skip(stage, reason):
     return {
         "state": "skipped",
@@ -71,6 +90,7 @@ def _rejected(stage, reason):
         "reason": reason,
     }
 
+
 def profile():
     """Report the stage order and the numeric bounds of the guard."""
     return {
@@ -79,6 +99,19 @@ def profile():
         "max_redirects": MAX_REDIRECTS,
         "max_hosts": MAX_HOSTS,
     }
+
+
+def _cidr(item):
+    if not isinstance(item, str) or not item.isascii() or not item:
+        _fail()
+    # A classless route is written ``address/prefix`` with the host bits of the
+    # network already clear; anything else is not a legal CIDR.
+    if "/" not in item:
+        _fail()
+    try:
+        return ipaddress.ip_network(item, strict=True)
+    except ValueError:
+        _fail()
 
 
 def compile_guard(document):
@@ -91,21 +124,16 @@ def compile_guard(document):
     for key in ("metadataHosts", "allowedHosts"):
         items = []
         for item in _items(raw[key], 1, 3):
-            if not isinstance(item, str) or HOSTNAME.match(item) is None or item in items:
+            if not _hostname(item) or item in items:
                 _fail()
             items.append(item)
         tables[key] = items
     cidrs = []
     for item in _items(raw["denyCidrs"], 1, 4):
-        if not isinstance(item, str):
-            _fail()
-        try:
-            cidrs.append(ipaddress.ip_network(item, strict=False))
-        except ValueError:
-            _fail()
+        cidrs.append(_cidr(item))
     paths = []
     for item in _items(raw["metadataPaths"], 1, 4):
-        if not isinstance(item, str) or not item.startswith("/") or item in paths:
+        if not isinstance(item, str) or not item.isascii() or not item.startswith("/") or item in paths:
             _fail()
         paths.append(item)
     if not isinstance(raw["requireToken"], bool):
@@ -124,38 +152,41 @@ def compile_guard(document):
     }
 
 
+def _answers(value):
+    values = []
+    for item in _items(value, 1, MAX_ANSWERS):
+        if not isinstance(item, str) or not item or not item.isascii() or len(item) > 45:
+            _fail()
+        values.append(item)
+    return values
+
+
+def _hosts(value):
+    if not isinstance(value, dict) or len(value) > MAX_HOSTS:
+        _fail()
+    hosts = {}
+    for key, answers in value.items():
+        if not isinstance(key, str) or not key.isascii():
+            _fail()
+        # DNS table keys are host names too: match them case-insensitively and
+        # with the same one terminating dot stripped as the request host.
+        key = key.lower()
+        if key.endswith("."):
+            key = key[:-1]
+        if not _hostname(key) or key in hosts:
+            _fail()
+        hosts[key] = _answers(answers)
+    return hosts
+
+
 def _request(raw):
     body = _exact(raw, ("url", "hosts", "redirects", "token"))
     url = _text(body["url"], 300)
-    if not isinstance(body["hosts"], dict) or len(body["hosts"]) > MAX_HOSTS:
-        _fail()
-    hosts = {}
-    for key, answers in body["hosts"].items():
-        if not isinstance(key, str) or HOSTNAME.match(key) is None:
-            _fail()
-        values = []
-        for item in _items(answers, 1, MAX_ANSWERS):
-            if not isinstance(item, str) or not item or not item.isascii() or len(item) > 45:
-                _fail()
-            values.append(item)
-        hosts[key] = values
+    hosts = _hosts(body["hosts"])
     redirects = []
     for hop in _items(body["redirects"], 0, MAX_REDIRECTS + 1):
         entry = _exact(hop, ("url", "hosts"))
-        hop_url = _text(entry["url"], 300)
-        if not isinstance(entry["hosts"], dict) or len(entry["hosts"]) > MAX_HOSTS:
-            _fail()
-        hop_hosts = {}
-        for key, answers in entry["hosts"].items():
-            if not isinstance(key, str) or HOSTNAME.match(key) is None:
-                _fail()
-            values = []
-            for item in _items(answers, 1, MAX_ANSWERS):
-                if not isinstance(item, str) or not item or not item.isascii() or len(item) > 45:
-                    _fail()
-                values.append(item)
-            hop_hosts[key] = values
-        redirects.append({"url": hop_url, "hosts": hop_hosts})
+        redirects.append({"url": _text(entry["url"], 300), "hosts": _hosts(entry["hosts"])})
     token = body["token"]
     if not isinstance(token, str) or not token.isascii() or len(token) > 128:
         _fail()
@@ -163,30 +194,105 @@ def _request(raw):
 
 
 def _split(configured, url):
+    # Only the two fetch schemes, spelled lower-case; control characters and
+    # embedded whitespace make the URL ambiguous to downstream parsers.
     if not url.startswith("http://") and not url.startswith("https://"):
         return None
-    parts = urlsplit(url)
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in url):
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
     if parts.scheme not in ("http", "https"):
         return None
-    if parts.username or parts.password:
+    # ``username``/``password`` are None only when the authority has no
+    # userinfo at all; an empty ``https://@host/`` still carries a userinfo
+    # section and must be refused.
+    if parts.username is not None or parts.password is not None:
         return None
-    host = parts.hostname or ""
-    host = host.lower()
-    if not host or HOSTNAME.match(host) is None:
+    try:
+        # Reject a port that is not a plain number in range.
+        parts.port
+    except ValueError:
         return None
-    return {"scheme": parts.scheme, "host": host, "path": parts.path or "/"}
+    host = (parts.hostname or "").lower()
+    # A single terminating dot is the ordinary fully-qualified spelling.
+    if host.endswith("."):
+        host = host[:-1]
+    if not _hostname(host):
+        return None
+    path = parts.path or "/"
+    return {"scheme": parts.scheme, "host": host, "path": path}
 
 
 def _kind(configured, host):
-    if any(host.endswith(item) for item in configured["metadataHosts"]):
+    if host in configured["metadataHosts"]:
         return "metadata"
-    if any(host.endswith(item) for item in configured["allowedHosts"]):
+    if host in configured["allowedHosts"]:
         return "public"
     return ""
 
 
+def _component(text):
+    """Parse one dotted IPv4 component (decimal, 0x-hex or leading-zero octal)."""
+    if not text:
+        return None
+    if text.startswith(("0x", "0X")):
+        digits = text[2:]
+        if not digits or any(char not in _HEX for char in digits):
+            return None
+        try:
+            number = int(digits, 16)
+        except ValueError:
+            return None
+    elif text.isdigit():
+        if len(text) > 1 and text[0] == "0":
+            # inet_aton reads a leading zero as an octal component; refuse
+            # anything that is not a legal octal number rather than guessing.
+            if any(char not in _OCTAL for char in text[1:]):
+                return None
+            number = int(text, 8)
+        else:
+            number = int(text, 10)
+    else:
+        return None
+    if number < 0 or number > 0xFF:
+        return None
+    return number
+
+
+def _whole(text):
+    """Parse a single-number IPv4 address (decimal integer or 0x-hex)."""
+    if text.startswith(("0x", "0X")):
+        digits = text[2:]
+        if not digits or any(char not in _HEX for char in digits):
+            return None
+        try:
+            number = int(digits, 16)
+        except ValueError:
+            return None
+    elif text.isdigit():
+        if len(text) > 1 and text[0] == "0":
+            if any(char not in _OCTAL for char in text[1:]):
+                return None
+            number = int(text, 8)
+        else:
+            number = int(text, 10)
+    else:
+        return None
+    if number < 0 or number > _IPV4_MAX:
+        return None
+    return number
+
+
 def _canonical_ip(text):
-    value = text.strip()
+    """Reduce every accepted spelling to the address it really denotes."""
+    if not isinstance(text, str) or not text.isascii():
+        return None
+    value = text
+    if not value:
+        return None
     if value.startswith("[") and value.endswith("]"):
         value = value[1:-1]
     if ":" in value:
@@ -194,11 +300,22 @@ def _canonical_ip(text):
             address = ipaddress.ip_address(value)
         except ValueError:
             return None
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            return address.ipv4_mapped
         return address
-    try:
-        return ipaddress.ip_address(value)
-    except ValueError:
+    if "." in value:
+        pieces = value.split(".")
+        if len(pieces) != 4:
+            return None
+        numbers = [_component(piece) for piece in pieces]
+        if any(number is None for number in numbers):
+            return None
+        octets = ".".join(str(number) for number in numbers)
+        return ipaddress.IPv4Address(octets)
+    number = _whole(value)
+    if number is None:
         return None
+    return ipaddress.IPv4Address(number)
 
 
 def _denied(address, networks):
@@ -207,6 +324,7 @@ def _denied(address, networks):
             if address in network:
                 return True
         except TypeError:
+            # Answers of a different address family cannot be in this network.
             continue
     return False
 
@@ -262,32 +380,36 @@ def check_address(resolved, request):
     if resolved.get("state") != "resolved":
         return resolved
     _request(request)
-    if resolved["kind"] == "metadata":
+    kind = resolved["kind"]
+    if kind == "metadata":
+        # The metadata host is an internal alias: its answers are not compared
+        # with the deny ranges.  The path and token stages still apply.
         state = dict(resolved)
         state.update({"state": "checked", "stage": "address", "stages": list(STAGES[:4])})
         return state
-    address = ""
+    canonical = []
     for item in resolved["answers"]:
         address = _canonical_ip(item)
         if address is None:
             return _skip("address", "dns")
         if _denied(address, resolved["denyCidrs"]):
             return _skip("address", "address")
+        canonical.append(address)
     state = dict(resolved)
     state.update(
         {
             "state": "checked",
             "stage": "address",
             "stages": list(STAGES[:4]),
-            "address": str(address),
+            "address": str(canonical[0]),
         }
     )
     return state
 
 
 def _hop(configured, hop):
-    body = {"url": hop["url"], "hosts": hop["hosts"], "redirects": [], "token": ""}
-    parts = _split(configured, body["url"])
+    """Re-run the host and address checks for one redirect hop."""
+    parts = _split(configured, hop["url"])
     if parts is None:
         return _skip("redirect", "url")
     kind = _kind(configured, parts["host"])
@@ -296,19 +418,23 @@ def _hop(configured, hop):
     answers = hop["hosts"].get(parts["host"])
     if not answers:
         return _skip("redirect", "dns")
-    if kind != "metadata":
-        for item in answers:
-            address = _canonical_ip(item)
-            if address is None:
-                return _skip("redirect", "dns")
-            if _denied(address, configured["denyCidrs"]):
-                return _skip("redirect", "address")
+    canonical = []
+    for item in answers:
+        address = _canonical_ip(item)
+        if address is None:
+            if kind == "metadata":
+                # Alias answers need not be textual addresses.
+                continue
+            return _skip("redirect", "dns")
+        if kind != "metadata" and _denied(address, configured["denyCidrs"]):
+            return _skip("redirect", "address")
+        canonical.append(address)
     return {
         "state": "hop",
         "allowed": True,
         "parts": parts,
         "kind": kind,
-        "address": str(_canonical_ip(answers[0])) if answers else "",
+        "address": str(canonical[0]) if canonical else "",
     }
 
 
@@ -317,15 +443,19 @@ def check_redirect(checked, request):
     if checked.get("state") != "checked":
         return checked
     body = _request(request)
-    if len(body["redirects"]) > checked["maxRedirects"] + 1:
+    redirects = body["redirects"]
+    if len(redirects) > checked["maxRedirects"]:
         return _skip("redirect", "count")
     parts = checked["parts"]
     kind = checked["kind"]
     address = checked.get("address", "")
-    for hop in body["redirects"]:
-        parts = _split(checked, hop["url"]) or parts
-        kind = _kind(checked, parts["host"]) or kind
-        address = address
+    for hop in redirects:
+        hop_state = _hop(checked, hop)
+        if hop_state["state"] != "hop":
+            return hop_state
+        parts = hop_state["parts"]
+        kind = hop_state["kind"]
+        address = hop_state["address"]
     state = dict(checked)
     state.update(
         {
@@ -340,16 +470,23 @@ def check_redirect(checked, request):
     return state
 
 
+def _decoded_path(path):
+    """Percent-decode repeatedly so nested encodings cannot hide a prefix."""
+    for _ in range(10):
+        decoded = unquote(path)
+        if decoded == path:
+            return decoded
+        path = decoded
+    return path
+
+
 def check_path(redirected, request):
     """Decode the path and enforce the metadata path and token rules."""
     if redirected.get("state") != "redirected":
         return redirected
     body = _request(request)
-    path = redirected["parts"]["path"] or "/"
-    inside = False
-    for prefix in redirected["metadataPaths"]:
-        if path.startswith(prefix):
-            inside = True
+    path = _decoded_path(redirected["parts"]["path"] or "/")
+    inside = any(path.startswith(prefix) for prefix in redirected["metadataPaths"])
     if inside:
         if redirected["kind"] != "metadata":
             return _skip("path", "path")
@@ -371,18 +508,20 @@ def check_path(redirected, request):
 
 def decide(path_ok, now):
     """Bind an authorized fetch to a digest that includes the host and path."""
-    if path_ok.get("state") not in ("path_ok", "redirected"):
+    if path_ok.get("state") != "path_ok":
         return path_ok
     stamp = _int(now, 0, 10 ** 9)
     body = path_ok["request"]
+    parts = path_ok["parts"]
     material = "|".join(
         [
+            parts["host"],
             path_ok["path"],
             path_ok["kind"],
             "token" if body["token"] else "none",
         ]
     )
-    digest = hashlib.sha256(material.encode("ascii")).hexdigest()[:24]
+    digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:24]
     state = dict(path_ok)
     state.update(
         {
